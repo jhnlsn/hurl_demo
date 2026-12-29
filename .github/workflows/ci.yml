@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    permissions: &read
+      contents: read
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: |
+          unformatted=$(gofmt -l .)
+          if [[ -n "$unformatted" ]]; then
+            echo "$unformatted"
+            exit 1
+          fi
+          go mod tidy -diff
+          go vet ./...
+
+  test:
+    runs-on: ubuntu-24.04
+    permissions: *read
+    steps:
+      - *checkout
+      - *go
+      - run: go test -race ./...
+
+  build:
+    runs-on: ubuntu-24.04
+    permissions: *read
+    steps:
+      - *checkout
+      - *go
+      - run: go build ./...
+
+  hurl:
+    runs-on: ubuntu-24.04
+    permissions: *read
+    steps:
+      - *checkout
+      - *go
+      - name: Install Hurl
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o hurl.tar.gz \
+            https://github.com/Orange-OpenSource/hurl/releases/download/8.1.0/hurl-8.1.0-x86_64-unknown-linux-gnu.tar.gz
+          echo 'b497e7ab328100c507f1f3323ebe7cc5990d831ae4f9473b74d40b02971da4ca  hurl.tar.gz' | sha256sum -c -
+          tar -xzf hurl.tar.gz --strip-components=2 hurl-8.1.0-x86_64-unknown-linux-gnu/bin/hurl
+      - name: Test the running API
+        run: |
+          go build -o "$RUNNER_TEMP/demo" .
+          "$RUNNER_TEMP/demo" &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl -fsS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health
+          kill -0 "$server"
+          "$RUNNER_TEMP/hurl" --test tests/*.hurl
+
+  audit:
+    runs-on: ubuntu-24.04
+    permissions: *read
+    steps:
+      - *checkout
+      - *go
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  actionlint:
+    runs-on: ubuntu-24.04
+    permissions: *read
+    steps:
+      - *checkout
+      - *go
+      - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions: *read
+    steps:
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: low
+          fail-on-scopes: runtime, development, unknown
+          retry-on-snapshot-warnings: true
+
+  secrets:
+    runs-on: ubuntu-24.04
+    permissions: *read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan PR commits or main history with Gitleaks
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          range=HEAD
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            range="$BASE_SHA..$HEAD_SHA"
+          fi
+          ./gitleaks git --redact --log-opts="$range" "$GITHUB_WORKSPACE"
+
+  # PR uploads are supported with a read-only token, including on forks.
+  codeql:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions: *read
+    steps: &codeql-steps
+      - *checkout
+      - *go
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: go
+          build-mode: manual
+          queries: security-extended
+      - run: go build ./...
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          output: ${{ runner.temp }}/sarif
+      - name: Fail on any CodeQL finding or missing results
+        run: |
+          jq -es '
+            [.[].runs[]] as $runs |
+            ($runs | length > 0) and
+            all($runs[]; (.results | type == "array" and length == 0))
+          ' "$RUNNER_TEMP"/sarif/*.sarif
+
+  codeql-main:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps: *codeql-steps
+
+  pr-checks:
+    if: always() && github.event_name == 'pull_request'
+    needs: [lint, test, build, hurl, audit, actionlint, dependency-review, secrets, codeql]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Require every applicable CI job to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
