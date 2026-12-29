@@ -15,7 +15,8 @@ brew install hurl
 go run main.go
 ```
 
-The server starts on `http://localhost:8080`.
+The server listens only on `http://127.0.0.1:8080`. Items are stored in memory.
+`POST /items` accepts one JSON object up to 64 KiB with a nonempty `name`.
 
 ## Endpoints
 

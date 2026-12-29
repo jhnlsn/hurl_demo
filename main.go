@@ -2,10 +2,13 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
+	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"sync"
+	"time"
 )
 
 type Item struct {
@@ -22,18 +25,37 @@ var (
 	nextID = 3
 )
 
-func main() {
-	http.HandleFunc("GET /health", handleHealth)
-	http.HandleFunc("GET /items", handleListItems)
-	http.HandleFunc("GET /items/{id}", handleGetItem)
-	http.HandleFunc("POST /items", handleCreateItem)
-	http.HandleFunc("DELETE /items/{id}", handleDeleteItem)
+const maxItemBody = 64 << 10 // 64 KiB
 
-	fmt.Println("Listening on :8080")
-	http.ListenAndServe(":8080", nil)
+func main() {
+	server := &http.Server{
+		Addr:              "127.0.0.1:8080",
+		Handler:           newHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       time.Minute,
+	}
+	log.Printf("Listening on http://%s", server.Addr)
+	log.Fatal(server.ListenAndServe())
+}
+
+func newHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", handleHealth)
+	mux.HandleFunc("GET /items", handleListItems)
+	mux.HandleFunc("GET /items/{id}", handleGetItem)
+	mux.HandleFunc("POST /items", handleCreateItem)
+	mux.HandleFunc("DELETE /items/{id}", handleDeleteItem)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
@@ -66,7 +88,12 @@ func handleCreateItem(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name string `json:"name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name == "" {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxItemBody))
+	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if err != nil || json.Unmarshal(data, &body) != nil || body.Name == "" {
 		http.Error(w, "invalid body", http.StatusBadRequest)
 		return
 	}
